@@ -9,13 +9,15 @@ import type { Readable, Writable } from 'node:stream';
 import {
   knock,
   certSubdomains,
+  smtpUsers,
+  harvestEmails,
   normalizeDomain,
   wordlists,
   loadPublicSuffixList,
   getPublicSuffix,
   getRegistrableDomain,
 } from './index.ts';
-import type { KnockOptions } from './index.ts';
+import type { KnockOptions, SmtpUsersOptions, SmtpConnect, MxResolver } from './index.ts';
 
 const { version } = JSON.parse(
   readFileSync(new URL('../package.json', import.meta.url), 'utf8'),
@@ -30,15 +32,21 @@ type Id = string | number;
 export interface McpServerOptions {
   input?: Readable;
   output?: Writable;
-  /** Merged into every knock() / certSubdomains() call, mainly for testing (resolver, fetch, psl). */
-  knockOptions?: Pick<KnockOptions, 'resolver' | 'fetch' | 'psl'>;
+  /** Merged into every knock() / certSubdomains() / harvestEmails() / smtpUsers() call, mainly for testing. */
+  knockOptions?: Pick<KnockOptions, 'resolver' | 'fetch' | 'psl'> & {
+    /** Injectable SMTP transport for knock_smtp_users. */
+    smtpConnect?: SmtpConnect;
+    /** Injectable MX resolver for knock_smtp_users. */
+    smtpResolver?: MxResolver;
+  };
 }
 
 class InvalidParams extends Error {}
 
 const INSTRUCTIONS = `knock enumerates subdomains of a domain using Certificate Transparency logs (passive, via crt.sh) and a wordlist DNS brute force with wildcard detection.
 Prefer knock_ct_lookup or knock_enumerate with passive: true for a quick, low-noise look; a full brute force sends ~31k DNS queries and takes roughly 30-90 seconds.
-Only enumerate domains the user owns or is authorized to assess.`;
+knock_harvest_emails collects email addresses from passive sources (crt.sh) without contacting the target. knock_smtp_users probes a domain's mail servers for valid usernames (active: it connects to the SMTP server); it reports catchAll when the server accepts every recipient.
+Only enumerate domains the user owns or is authorized to assess. knock_smtp_users is intrusive: RCPT/VRFY probing is flagged as spammer behaviour by spam filters and blocklists (Spamhaus et al.) and can get the sending IP and HELO domain blacklisted, so confirm authorization before calling it and prefer passive tools otherwise.`;
 
 const domainProperty = {
   type: 'string',
@@ -60,6 +68,11 @@ const TOOLS = [
           description: 'Skip the wordlist brute force; Certificate Transparency only. Default false.',
         },
         ct: { type: 'boolean', description: 'Query Certificate Transparency logs. Default true.' },
+        ctTimeout: {
+          type: 'integer',
+          minimum: 1,
+          description: 'crt.sh request timeout per attempt in milliseconds (one retry). Default 30000.',
+        },
         verify: {
           type: 'boolean',
           description: 'Resolve CT-discovered names over DNS. Default true.',
@@ -117,7 +130,71 @@ const TOOLS = [
         timeout: {
           type: 'integer',
           minimum: 1,
-          description: 'Request timeout in milliseconds. Default 15000.',
+          description: 'Request timeout per attempt in milliseconds (one retry). Default 30000.',
+        },
+      },
+      required: ['domain'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, openWorldHint: true },
+  },
+  {
+    name: 'knock_harvest_emails',
+    title: 'Harvest email addresses',
+    description:
+      'Collect email addresses under a domain from passive sources that never contact the target. Ships a Certificate Transparency source (crt.sh) that finds the email identities in S/MIME and client certificates. Returns { domain, emails: [{ address, sources }], sources: [{ name, count, error }], stats }. Addresses are restricted to the domain and its subdomains.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        domain: domainProperty,
+        timeout: {
+          type: 'integer',
+          minimum: 1,
+          description: 'Per-source request timeout in milliseconds. Default 30000.',
+        },
+      },
+      required: ['domain'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, openWorldHint: true },
+  },
+  {
+    name: 'knock_smtp_users',
+    title: 'Enumerate SMTP users',
+    description:
+      "Probe a domain's mail servers for valid usernames. Resolves the domain's MX (falling back to its implicit A-record MX), connects over SMTP, and tests each username with RCPT TO (default) or VRFY. Active: it connects to the mail server. A random baseline address is probed first; if the server accepts it, catchAll is reported and enumeration is skipped because results would be meaningless. Returns { domain, mx, host, method, catchAll, results: [{ user, email, code, message }], stats, error }. A connection or protocol failure is reported in error, not thrown. Intrusive: RCPT/VRFY probing is flagged as spammer behaviour and can get the sending IP and HELO domain blacklisted (Spamhaus et al.) — confirm the user is authorized to probe the domain before calling, and prefer the passive knock_harvest_emails where it will do.",
+    inputSchema: {
+      type: 'object',
+      properties: {
+        domain: domainProperty,
+        users: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Usernames to try. Defaults to a bundled list of ~150 common names and role accounts.',
+        },
+        method: {
+          type: 'string',
+          enum: ['rcpt', 'vrfy'],
+          description: 'Probe method: "rcpt" (RCPT TO, default) or "vrfy" (VRFY).',
+        },
+        helo: {
+          type: 'string',
+          description: 'Name sent in EHLO/HELO. Defaults to the target domain.',
+        },
+        from: {
+          type: 'string',
+          description: 'MAIL FROM address used by the rcpt method. Defaults to postmaster@<helo>.',
+        },
+        port: { type: 'integer', minimum: 1, maximum: 65535, description: 'SMTP port. Default 25.' },
+        timeout: {
+          type: 'integer',
+          minimum: 1,
+          description: 'Per-reply timeout in milliseconds. Default 10000.',
+        },
+        servers: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'DNS server IPs for MX resolution instead of the system resolvers.',
         },
       },
       required: ['domain'],
@@ -209,6 +286,7 @@ export async function serveMcp(options: McpServerOptions = {}): Promise<void> {
           ...knockOptions,
           signal,
           ct: optional(args, 'ct', isBoolean, 'a boolean') ?? true,
+          ctTimeout: optional(args, 'ctTimeout', isPositiveInteger, 'a positive integer'),
           verify: optional(args, 'verify', isBoolean, 'a boolean') ?? true,
           baseDomainOnly: !(optional(args, 'fullHost', isBoolean, 'a boolean') ?? false),
           wordlist: wordlists[list ?? 'subs'],
@@ -224,6 +302,7 @@ export async function serveMcp(options: McpServerOptions = {}): Promise<void> {
         };
         if (passive && !run.ct) throw new InvalidParams('passive with ct: false leaves nothing to do');
         if (run.timeout === undefined) delete run.timeout;
+        if (run.ctTimeout === undefined) delete run.ctTimeout;
         let found = 0;
         run.onResult = (result) => {
           found += 1;
@@ -233,7 +312,7 @@ export async function serveMcp(options: McpServerOptions = {}): Promise<void> {
         const { stats, wildcard, ct } = report;
         const summary =
           `${report.domain}: ${stats.found} found from ${stats.candidates} candidates` +
-          (ct.enabled ? `, ${ct.names} CT names (${ct.unresolved.length} unresolved)` : '') +
+          (ct.enabled && !ct.error ? `, ${ct.names} CT names (${ct.unresolved.length} unresolved)` : '') +
           (wildcard.detected ? `, wildcard DNS detected (${wildcard.addresses.join(', ')})` : '') +
           (ct.error ? `, CT lookup failed: ${ct.error}` : '') +
           ` in ${(stats.durationMs / 1000).toFixed(1)}s`;
@@ -247,6 +326,51 @@ export async function serveMcp(options: McpServerOptions = {}): Promise<void> {
           timeout: optional(args, 'timeout', isPositiveInteger, 'a positive integer'),
         });
         return toolResult({ domain, names }, `${names.length} CT names under ${domain}`);
+      }
+      case 'knock_harvest_emails': {
+        const domain = required(args, 'domain');
+        const report = await harvestEmails(domain, {
+          signal,
+          fetch: knockOptions.fetch,
+          timeout: optional(args, 'timeout', isPositiveInteger, 'a positive integer'),
+        });
+        const perSource = report.sources
+          .map((s) => `${s.name}:${s.error ? 'err' : s.count}`)
+          .join(' ');
+        return toolResult(
+          report as unknown as JsonObject,
+          `${report.domain}: ${report.stats.emails} emails (${perSource})`,
+        );
+      }
+      case 'knock_smtp_users': {
+        const domain = required(args, 'domain');
+        const method = optional(args, 'method', isString, 'a string');
+        if (method !== undefined && method !== 'rcpt' && method !== 'vrfy') {
+          throw new InvalidParams('"method" must be "rcpt" or "vrfy"');
+        }
+        const run: SmtpUsersOptions = {
+          signal,
+          connect: knockOptions.smtpConnect,
+          resolver: knockOptions.smtpResolver,
+          method: method as SmtpUsersOptions['method'],
+          users: optional(args, 'users', isStringArray, 'an array of strings'),
+          helo: optional(args, 'helo', isString, 'a string'),
+          from: optional(args, 'from', isString, 'a string'),
+          port: optional(args, 'port', isPositiveInteger, 'a positive integer'),
+          timeout: optional(args, 'timeout', isPositiveInteger, 'a positive integer'),
+          servers: optional(args, 'servers', isStringArray, 'an array of strings'),
+        };
+        let found = 0;
+        run.onResult = (result) => {
+          found += 1;
+          progress(found, result.email);
+        };
+        const report = await smtpUsers(domain, run);
+        const summary =
+          `${report.domain}: ${report.stats.found} users from ${report.stats.probed} probed on ${report.host}` +
+          (report.catchAll ? ' — catch-all server, enumeration skipped' : '') +
+          (report.error ? ` — ${report.error}` : '');
+        return toolResult(report as unknown as JsonObject, summary);
       }
       case 'knock_registrable_domain': {
         const host = normalizeDomain(required(args, 'host'));

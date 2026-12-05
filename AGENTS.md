@@ -6,12 +6,14 @@ sync when the public API, CLI flags or MCP tools change.
 
 ## Layout
 
-- `src/index.ts` — library: `knock()`, `certSubdomains()`, wordlist helpers, types.
+- `src/index.ts` — library: `knock()`, `certSubdomains()`, `crtShQuery()`, wordlist helpers, types; re-exports the modules below.
+- `src/smtp.ts` — `smtpUsers()` SMTP username enumeration (injectable `connect`/`resolver`).
+- `src/email.ts` — `harvestEmails()` passive email harvesting with pluggable `EmailSource`s.
 - `src/psl.ts` — Public Suffix List parsing and lookups (re-exported from index).
 - `src/cli.ts` — the `knock` bin. `--mcp` hands off to `src/mcp.ts`.
 - `src/mcp.ts` — MCP server over stdio, hand-rolled newline-delimited JSON-RPC.
-- `lists/` — bundled wordlists (`subs.txt`, `org.txt`) and the vendored
-  `public_suffix_list.dat` (refresh with `npm run update-psl`).
+- `lists/` — bundled wordlists (`subs.txt`, `org.txt`, `users.txt`) and the
+  vendored `public_suffix_list.dat` (refresh with `npm run update-psl`).
 - `test/*.test.ts` — `node:test` suites, run directly from TypeScript.
 - `dist/` — build output; gitignored, but it is what ships.
 
