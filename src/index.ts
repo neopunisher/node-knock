@@ -73,7 +73,10 @@ export type KnockFetch = (
 ) => Promise<{ ok: boolean; status: number; json(): Promise<unknown> }>;
 
 export interface CertSubdomainsOptions {
-  /** Request timeout in milliseconds. Default 15000. */
+  /**
+   * Per-attempt request timeout in milliseconds. Default 30000. A timed-out,
+   * failed or 429/5xx request is retried once.
+   */
   timeout?: number;
   signal?: AbortSignal;
   /** Injectable fetch implementation, mainly for testing. */
@@ -99,7 +102,7 @@ export interface KnockOptions {
   wildcardTests?: number;
   /** Pull candidates from Certificate Transparency logs. Default true. */
   ct?: boolean;
-  /** CT request timeout in milliseconds. Default 15000. */
+  /** CT request timeout in milliseconds, per attempt (one retry). Default 30000. */
   ctTimeout?: number;
   /** Resolve CT-discovered names over DNS. Default true. */
   verify?: boolean;
@@ -134,6 +137,7 @@ export interface KnockOptions {
 export const wordlists = {
   subs: fileURLToPath(new URL('../lists/subs.txt', import.meta.url)),
   org: fileURLToPath(new URL('../lists/org.txt', import.meta.url)),
+  users: fileURLToPath(new URL('../lists/users.txt', import.meta.url)),
 };
 
 // DNS answers that simply mean "nothing there", as opposed to a lookup failure.
@@ -171,7 +175,7 @@ const defaults: KnockDefaults = {
   family: 4,
   wildcardTests: 3,
   ct: true,
-  ctTimeout: 15000,
+  ctTimeout: 30000,
   verify: true,
   web: false,
   webTimeout: 5000,
@@ -217,6 +221,51 @@ export async function loadWordlist(path: string): Promise<string[]> {
 }
 
 /**
+ * Run a raw crt.sh identity query and return the decoded JSON entries (an array
+ * of certificate records, or `[]` when the response is not a JSON array).
+ *
+ * `identity` is passed to crt.sh's `q` parameter and may use `%` as a wildcard,
+ * e.g. `%.example.com` for subject names or `%@%example.com` for email
+ * addresses. crt.sh is often slow on a query it has not cached yet and sheds
+ * load with 5xx/429, so a failed attempt gets one retry (by which point the
+ * query is usually cached server-side).
+ */
+export async function crtShQuery(
+  identity: string,
+  options: CertSubdomainsOptions = {},
+): Promise<unknown[]> {
+  const { timeout = defaults.ctTimeout, signal, fetch: fetchImpl = globalThis.fetch } = options;
+  const url = `https://crt.sh/?q=${encodeURIComponent(identity)}&output=json`;
+  let entries: unknown;
+  for (let attempt = 1; ; attempt++) {
+    signal?.throwIfAborted();
+    const signals = [AbortSignal.timeout(timeout)];
+    if (signal) signals.push(signal);
+    try {
+      const response = await fetchImpl(url, {
+        signal: AbortSignal.any(signals),
+        headers: { accept: 'application/json' },
+      });
+      if (!response.ok) {
+        const error = new Error(`crt.sh responded with HTTP ${response.status}`);
+        const retryable = response.status === 429 || response.status >= 500;
+        throw Object.assign(error, { retryable });
+      }
+      entries = await response.json();
+      break;
+    } catch (err) {
+      if (signal?.aborted) throw err;
+      if (attempt < 2 && (err as { retryable?: boolean })?.retryable !== false) continue;
+      if (err instanceof Error && err.name === 'TimeoutError') {
+        throw new Error(`crt.sh did not respond within ${timeout}ms (${attempt} attempts)`);
+      }
+      throw err;
+    }
+  }
+  return Array.isArray(entries) ? entries : [];
+}
+
+/**
  * Query Certificate Transparency logs (via crt.sh) for names certified under
  * `domain`. Purely passive: one HTTPS request, no DNS traffic to the target.
  * Wildcard entries like "*.dev.example.com" are reported as "dev.example.com".
@@ -227,18 +276,9 @@ export async function certSubdomains(
   options: CertSubdomainsOptions = {},
 ): Promise<string[]> {
   const target = normalizeDomain(domain);
-  const { timeout = defaults.ctTimeout, signal, fetch: fetchImpl = globalThis.fetch } = options;
-  const url = `https://crt.sh/?q=${encodeURIComponent(`%.${target}`)}&output=json`;
-  const signals = [AbortSignal.timeout(timeout)];
-  if (signal) signals.push(signal);
-  const response = await fetchImpl(url, {
-    signal: AbortSignal.any(signals),
-    headers: { accept: 'application/json' },
-  });
-  if (!response.ok) throw new Error(`crt.sh responded with HTTP ${response.status}`);
-  const entries = await response.json();
+  const entries = await crtShQuery(`%.${target}`, options);
   const names = new Set<string>();
-  for (const entry of Array.isArray(entries) ? entries : []) {
+  for (const entry of entries) {
     const record = entry as { common_name?: unknown; name_value?: unknown };
     const candidates = [record?.common_name, ...String(record?.name_value ?? '').split('\n')];
     for (const candidate of candidates) {
@@ -459,5 +499,25 @@ export {
   getRegistrableDomain,
 } from './psl.ts';
 export type { PublicSuffixRule, PublicSuffixRules, PublicSuffixOptions } from './psl.ts';
+
+export { smtpUsers, tcpConnect } from './smtp.ts';
+export type {
+  SmtpUsersOptions,
+  SmtpUserReport,
+  SmtpUserResult,
+  SmtpMethod,
+  SmtpConnection,
+  SmtpConnect,
+  MxResolver,
+} from './smtp.ts';
+
+export { harvestEmails, crtShEmailSource } from './email.ts';
+export type {
+  HarvestEmailsOptions,
+  EmailHarvestReport,
+  EmailResult,
+  EmailSource,
+  EmailSourceContext,
+} from './email.ts';
 
 export default knock;

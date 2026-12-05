@@ -171,15 +171,62 @@ test('certSubdomains extracts in-scope names from crt.sh entries', async () => {
   );
 });
 
-test('certSubdomains throws on a non-OK response', async () => {
-  const fetch: KnockFetch = async () => ({
-    ok: false,
-    status: 503,
-    async json() {
-      return [];
-    },
+test('certSubdomains throws on a non-OK response, retrying only 429/5xx', async () => {
+  const failing = (status: number) => {
+    let calls = 0;
+    const fetch: KnockFetch = async () => {
+      calls += 1;
+      return {
+        ok: false,
+        status,
+        async json() {
+          return [];
+        },
+      };
+    };
+    return { fetch, calls: () => calls };
+  };
+  const unavailable = failing(503);
+  await assert.rejects(certSubdomains('example.com', { fetch: unavailable.fetch }), /HTTP 503/);
+  assert.equal(unavailable.calls(), 2);
+  const notFound = failing(404);
+  await assert.rejects(certSubdomains('example.com', { fetch: notFound.fetch }), /HTTP 404/);
+  assert.equal(notFound.calls(), 1);
+});
+
+test('certSubdomains retries once after a timeout and reports a clear error', async () => {
+  const hang: KnockFetch = (_url, init) =>
+    new Promise((_resolve, reject) => {
+      init.signal.addEventListener('abort', () => reject(init.signal.reason), { once: true });
+    });
+  let calls = 0;
+  const slowThenFast: KnockFetch = async (url, init) => {
+    calls += 1;
+    if (calls === 1) return hang(url, init);
+    return ctResponse([{ common_name: 'www.example.com', name_value: '' }])(url, init);
+  };
+  assert.deepEqual(await certSubdomains('example.com', { fetch: slowThenFast, timeout: 20 }), [
+    'www.example.com',
+  ]);
+  assert.equal(calls, 2);
+  await assert.rejects(
+    certSubdomains('example.com', { fetch: hang, timeout: 20 }),
+    /crt\.sh did not respond within 20ms \(2 attempts\)/,
+  );
+});
+
+test('certSubdomains does not retry when the caller aborts', async () => {
+  let calls = 0;
+  const controller = new AbortController();
+  const fetch: KnockFetch = (_url, init) => {
+    calls += 1;
+    controller.abort();
+    return Promise.reject(init.signal.reason);
+  };
+  await assert.rejects(certSubdomains('example.com', { fetch, signal: controller.signal }), {
+    name: 'AbortError',
   });
-  await assert.rejects(certSubdomains('example.com', { fetch }), /HTTP 503/);
+  assert.equal(calls, 1);
 });
 
 test('knock merges CT names, verifies them, and tracks unresolved ones', async () => {
@@ -244,6 +291,14 @@ test('a failed CT lookup is reported but does not abort the run', async () => {
   });
   assert.equal(report.ct.error, 'network down');
   assert.equal(report.stats.found, 1);
+});
+
+test('CLI: rejects a bad --ct-timeout', () => {
+  const run = spawnSync(process.execPath, [CLI, '--ct-timeout', 'soon', 'example.com'], {
+    encoding: 'utf8',
+  });
+  assert.equal(run.status, 1);
+  assert.match(run.stderr, /--ct-timeout expects a positive integer/);
 });
 
 test('CLI: --help and --version work', () => {

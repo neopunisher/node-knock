@@ -96,7 +96,13 @@ test('mcp: lists tools with input schemas', async () => {
   const client = connect();
   const { result } = await client.request('tools/list').response;
   const names = result.tools.map((tool: Message) => tool.name);
-  assert.deepEqual(names, ['knock_enumerate', 'knock_ct_lookup', 'knock_registrable_domain']);
+  assert.deepEqual(names, [
+    'knock_enumerate',
+    'knock_ct_lookup',
+    'knock_harvest_emails',
+    'knock_smtp_users',
+    'knock_registrable_domain',
+  ]);
   for (const tool of result.tools) {
     assert.equal(tool.inputSchema.type, 'object');
     assert.ok(tool.description.length > 20);
@@ -149,6 +155,77 @@ test('mcp: knock_ct_lookup and knock_registrable_domain', async () => {
     publicSuffix: 'co.uk',
     registrableDomain: 'example.co.uk',
   });
+  await client.close();
+});
+
+test('mcp: knock_harvest_emails returns in-scope addresses', async () => {
+  const emailFetch: KnockFetch = async () => ({
+    ok: true,
+    status: 200,
+    async json() {
+      return [{ common_name: 'ceo@example.com', name_value: 'intern@notexample.org' }];
+    },
+  });
+  const client = connect({ resolver, fetch: emailFetch, psl });
+  const { result } = await client.request('tools/call', {
+    name: 'knock_harvest_emails',
+    arguments: { domain: 'example.com' },
+  }).response;
+  assert.equal(result.isError, undefined);
+  assert.deepEqual(result.structuredContent.emails, [
+    { address: 'ceo@example.com', sources: ['crt.sh'] },
+  ]);
+  assert.match(result.content[0].text, /1 emails/);
+  await client.close();
+});
+
+test('mcp: knock_smtp_users drives an injected transport', async () => {
+  const buffer: string[] = ['220 mail.test ESMTP\r\n'];
+  const commands: string[] = [];
+  let wake: ((v: string | null) => void) | null = null;
+  const push = (line: string) => {
+    const chunk = `${line}\r\n`;
+    if (wake) {
+      const w = wake;
+      wake = null;
+      w(chunk);
+    } else buffer.push(chunk);
+  };
+  const smtpConnect = async () => ({
+    read() {
+      if (buffer.length) return Promise.resolve(buffer.shift()!);
+      return new Promise<string | null>((r) => {
+        wake = r;
+      });
+    },
+    write(data: string) {
+      const line = data.replace(/\r?\n$/, '');
+      commands.push(line);
+      const verb = line.split(/\s+/)[0]!.toUpperCase();
+      if (verb === 'RCPT') {
+        push(/<admin@/.test(line) ? '250 ok' : '550 no');
+      } else {
+        push('250 ok');
+      }
+    },
+    close() {},
+  });
+  const smtpResolver = { async resolveMx() {
+    return [{ exchange: 'mx.example.com', priority: 10 }];
+  } };
+
+  const client = connect({ resolver, fetch, psl, smtpConnect, smtpResolver });
+  const { result } = await client.request('tools/call', {
+    name: 'knock_smtp_users',
+    arguments: { domain: 'example.com', users: ['admin', 'ghost'] },
+  }).response;
+  assert.equal(result.isError, undefined);
+  assert.equal(result.structuredContent.host, 'mx.example.com');
+  assert.deepEqual(
+    result.structuredContent.results.map((r: Message) => r.email),
+    ['admin@example.com'],
+  );
+  assert.match(result.content[0].text, /1 users from 3 probed/);
   await client.close();
 });
 

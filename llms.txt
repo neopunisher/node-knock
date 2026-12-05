@@ -36,7 +36,7 @@ const names = await certSubdomains('example.com'); // string[], sorted, apex exc
 }
 ```
 
-Options (all optional): `words` (string[], overrides `wordlist`; `[]` = passive), `wordlist` (file path; default `wordlists.subs`), `ct` (true), `ctTimeout` (15000), `verify` (true; resolve CT names), `concurrency` (64), `timeout` (5000 ms per DNS query), `tries` (2), `servers` (DNS server IPs), `family` (4 | 6 | 'any'; default 4), `wildcardTests` (3; 0 disables), `web` (false; HEAD http/https on found hosts), `webTimeout` (5000), `baseDomainOnly` (true), `icannOnly` (false; ignore private PSL suffixes like github.io), `signal` (AbortSignal), `onResult` (callback), and test injectables `resolver`, `fetch`, `psl`.
+Options (all optional): `words` (string[], overrides `wordlist`; `[]` = passive), `wordlist` (file path; default `wordlists.subs`), `ct` (true), `ctTimeout` (30000 ms per attempt; timeouts, network errors and 429/5xx retry once), `verify` (true; resolve CT names), `concurrency` (64), `timeout` (5000 ms per DNS query), `tries` (2), `servers` (DNS server IPs), `family` (4 | 6 | 'any'; default 4), `wildcardTests` (3; 0 disables), `web` (false; HEAD http/https on found hosts), `webTimeout` (5000), `baseDomainOnly` (true), `icannOnly` (false; ignore private PSL suffixes like github.io), `signal` (AbortSignal), `onResult` (callback), and test injectables `resolver`, `fetch`, `psl`.
 
 Behavior worth knowing:
 - A CT lookup failure does not reject; it is reported in `report.ct.error` and the run continues with the wordlist.
@@ -44,7 +44,24 @@ Behavior worth knowing:
 - `report.ct.unresolved` lists CT names that no longer resolve (stale or internal hosts).
 - `knock()` rejects with the abort reason when `signal` aborts, and with a `TypeError` for unusable input.
 
-Other exports: `normalizeDomain(input)`, `parseWordlist(text)`, `loadWordlist(path)`, `wordlists` (`{ subs, org }` absolute paths), `getRegistrableDomain(host, rules, { icannOnly })`, `getPublicSuffix(host, rules, opts)`, `loadPublicSuffixList(path?)`, `parsePublicSuffixList(text)`, `publicSuffixListPath`, and all the types (`KnockOptions`, `KnockReport`, `KnockResult`, ...). Default export is `knock`.
+Other exports: `normalizeDomain(input)`, `parseWordlist(text)`, `loadWordlist(path)`, `wordlists` (`{ subs, org, users }` absolute paths), `crtShQuery(identity, opts)` (raw crt.sh identity query), `getRegistrableDomain(host, rules, { icannOnly })`, `getPublicSuffix(host, rules, opts)`, `loadPublicSuffixList(path?)`, `parsePublicSuffixList(text)`, `publicSuffixListPath`, and all the types (`KnockOptions`, `KnockReport`, `KnockResult`, ...). Default export is `knock`.
+
+## Username & email enumeration
+
+```js
+import { smtpUsers, harvestEmails } from 'knock';
+
+// Enumerate mailbox usernames on the domain's mail servers (active: connects to the MX).
+const smtp = await smtpUsers('example.com', { users: ['admin', 'root'] }); // defaults to the bundled users list
+// smtp = { domain, mx, host, method, catchAll, results: [{ user, email, code, message }], stats, error }
+
+// Harvest email addresses from passive sources (no contact with the target).
+const { emails } = await harvestEmails('example.com'); // emails = [{ address, sources }], sorted
+```
+
+`smtpUsers(domain, options?)` is active and intrusive: it connects to the target's MX and probes it with `RCPT TO`/`VRFY`, which spam filters and blocklists (Spamhaus et al.) flag as spammer behaviour — it can get the sending IP and HELO domain blacklisted, so only run it against authorized domains and prefer `harvestEmails()` when passive addresses suffice. It resolves the domain's MX (implicit A-record MX fallback), probes a random baseline first and reports `catchAll: true` (skipping enumeration) if the server accepts any recipient, then probes each username with `RCPT TO` (default) or `VRFY`. Connection/protocol failures go in `report.error`, not thrown; an aborted `signal` rejects. Options: `users` (string[]), `userlist` (path; default `wordlists.users`), `method` (`'rcpt'` | `'vrfy'`), `helo` (default the domain), `from` (default `postmaster@<helo>`), `port` (25), `timeout` (10000 ms per reply), `servers`, `signal`, `onResult`, and injectables `resolver` (MX) / `connect` (transport).
+
+`harvestEmails(domain, options?)` collects addresses from pluggable passive `sources` (default: `[crtShEmailSource]`, which mines email identities from crt.sh certificate records), restricts them to the domain and its subdomains, dedupes, and returns `{ domain, emails, sources: [{ name, count, error }], stats }`. A failing source is recorded, not thrown. Options: `sources` (`EmailSource[]`), `timeout` (30000 ms), `signal`, `fetch`, `onResult`.
 
 ## CLI
 
@@ -52,7 +69,7 @@ Other exports: `normalizeDomain(input)`, `parseWordlist(text)`, `loadWordlist(pa
 knock [options] <domain> [domain ...]
 ```
 
-`-p/--passive` (CT only), `--no-ct`, `--no-verify`, `--full-host` (skip registrable-domain reduction), `-l/--list <path|subs|org>`, `-c/--concurrency <n>`, `-t/--timeout <ms>`, `-s/--server <ip>` (repeatable), `-6/--ipv6`, `-w/--web`, `-j/--json` (full report), `-q/--quiet` (hostnames only), `--mcp`. Results go to stdout, diagnostics to stderr; exit code 1 if any domain failed.
+Default mode is subdomain enumeration: `-p/--passive` (CT only), `--no-ct`, `--ct-timeout <ms>` (default 30000), `--no-verify`, `--full-host` (skip registrable-domain reduction), `-l/--list <path|subs|org>`, `-c/--concurrency <n>`, `-t/--timeout <ms>`, `-s/--server <ip>` (repeatable), `-6/--ipv6`, `-w/--web`. `--smtp` switches to SMTP user enumeration: `--users <path>` (default bundled list), `--method <rcpt|vrfy>`, `--helo <name>`, `--from <address>`, `--port <n>` (25), `-t/--timeout <ms>` (per reply, 10000), `-s/--server <ip>` (MX resolution). `--emails` switches to passive email harvesting: `--ct-timeout <ms>` (per source). `--smtp` and `--emails` are mutually exclusive. Shared: `-j/--json` (full report), `-q/--quiet` (results only), `--mcp`. Results go to stdout, diagnostics to stderr; exit code 1 if any domain failed.
 
 ## MCP server
 
@@ -61,6 +78,8 @@ knock [options] <domain> [domain ...]
 Tools (all read-only; results include `structuredContent` plus a JSON text block):
 - `knock_enumerate` — full `knock()` run. Args: `domain` (required), `passive`, `ct`, `verify`, `fullHost`, `wordlist` ("subs" | "org"), `words`, `concurrency`, `timeout`, `servers`, `ipv6`, `web`. Returns the `KnockReport`. Sends progress notifications per found host when the call carries a progress token, and supports cancellation.
 - `knock_ct_lookup` — `certSubdomains()`. Args: `domain`, `timeout`. Returns `{ domain, names }`.
+- `knock_harvest_emails` — `harvestEmails()`, passive. Args: `domain`, `timeout`. Returns `{ domain, emails, sources, stats }`.
+- `knock_smtp_users` — `smtpUsers()`, active (connects to the MX). Args: `domain`, `users`, `method` ("rcpt" | "vrfy"), `helo`, `from`, `port`, `timeout`, `servers`. Returns the SMTP report; streams progress per found user; reports `catchAll` when the server accepts any recipient.
 - `knock_registrable_domain` — offline PSL lookup. Args: `host`, `icannOnly`. Returns `{ host, publicSuffix, registrableDomain }`.
 
 ## Links
