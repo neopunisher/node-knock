@@ -239,7 +239,15 @@ export async function crtShQuery(
   let entries: unknown;
   for (let attempt = 1; ; attempt++) {
     signal?.throwIfAborted();
-    const signals = [AbortSignal.timeout(timeout)];
+    // A ref'd timer, not AbortSignal.timeout(): the latter's timer is unref'd,
+    // so on Node 22 a pending request lets the event loop drain before it can
+    // fire. We abort explicitly and clear the timer once the request settles.
+    const timer = new AbortController();
+    const onTimeout = setTimeout(
+      () => timer.abort(new DOMException(`crt.sh request timed out`, 'TimeoutError')),
+      timeout,
+    );
+    const signals = [timer.signal];
     if (signal) signals.push(signal);
     try {
       const response = await fetchImpl(url, {
@@ -260,6 +268,8 @@ export async function crtShQuery(
         throw new Error(`crt.sh did not respond within ${timeout}ms (${attempt} attempts)`);
       }
       throw err;
+    } finally {
+      clearTimeout(onTimeout);
     }
   }
   return Array.isArray(entries) ? entries : [];
