@@ -1,0 +1,27 @@
+# CircleCI runs the same gates as .github/workflows/ci.yml
+# (typecheck + tests + build on Node 22 and 24). The repo's CircleCI
+# integration previously had no config and failed every build with
+# "No configuration was found in your project".
+version: 2.1
+
+jobs:
+  test:
+    parameters:
+      node-version:
+        type: string
+    docker:
+      - image: cimg/node:<< parameters.node-version >>
+    steps:
+      - checkout
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+
+workflows:
+  ci:
+    jobs:
+      - test:
+          matrix:
+            parameters:
+              node-version: ["22", "24"]
