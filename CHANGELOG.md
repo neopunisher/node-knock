@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.2.0 (2026-12-06)
 
 ### Fixed
 - The crt.sh lookup no longer fails a run just because crt.sh is slow. The
