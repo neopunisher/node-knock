@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+- **New default wordlist** (`lists/subs.txt`, still ~31k labels): the 31,000
+  subdomain labels most used in the wild, most common first, measured from
+  the ip.thc.org October 2026 DNS dump (3.03B hostnames under 505M registrable
+  domains). Labels are ranked by how many distinct domains use them, so
+  wildcard zones can't skew the order; rDNS and IP-derived labels are
+  excluded. Common names the old list missed or ranked last are now near the
+  top (`staging`, `smtp`, `autoconfig`, `mta-sts`, `gitlab`, `n8n`,
+  `grafana`, `autodiscover`, `test`), so a brute force cut short by
+  `AbortSignal` finds more. Only 1,850 labels carry over from the old list.
+
 ## 1.1.0 (2026-09-26)
 
 ### Added
