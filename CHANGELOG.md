@@ -1,5 +1,37 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- The crt.sh lookup no longer fails a run just because crt.sh is slow. The
+  timeout is now 30s per attempt (was 15s), and a timeout, network error or
+  429/5xx response is retried once, by which time crt.sh has usually cached
+  the query. A timeout reports "crt.sh did not respond within …" rather than
+  the bare abort message.
+- The CLI and MCP summaries no longer claim "0 ct names" when the CT lookup
+  failed.
+
+### Added
+- Username enumeration. `smtpUsers(domain, options?)` enumerates valid mailbox
+  usernames on a domain's mail servers over SMTP (`RCPT TO` by default, or
+  `VRFY`), resolving MX with an implicit A-record fallback and detecting
+  catch-all servers via a random baseline probe. Exposed as the `--smtp` CLI
+  mode (with `--users`, `--method`, `--helo`, `--from`, `--port`) and the
+  `knock_smtp_users` MCP tool. The transport and MX resolver are injectable.
+  Because `RCPT`/`VRFY` probing can get the sending IP and HELO domain
+  blacklisted, the docs, the CLI help, a stderr caution printed before the
+  `--smtp` run, and the MCP tool/server descriptions all flag it as intrusive.
+- Passive email harvesting. `harvestEmails(domain, options?)` collects email
+  addresses under a domain from pluggable passive sources — shipping a crt.sh
+  source that mines certificate email identities — restricted to the domain
+  and its subdomains. Exposed as the `--emails` CLI mode and the
+  `knock_harvest_emails` MCP tool.
+- A bundled `lists/users.txt` username wordlist, exported as `wordlists.users`.
+- `crtShQuery(identity, options?)` export: run a raw crt.sh identity query and
+  get back the decoded JSON records (shared by the CT and email lookups).
+- `--ct-timeout <ms>` CLI flag and `ctTimeout` on the `knock_enumerate` MCP
+  tool.
+
 ## 1.1.0 (2026-09-26)
 
 ### Added
